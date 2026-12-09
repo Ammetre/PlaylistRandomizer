@@ -5,11 +5,13 @@
 #include <QEvent>
 #include "playlist_table.h"
 #include <QApplication>
+#include <QSettings>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QColor>
+#include <QFontMetrics>
 #include <QSlider>
 #include <QStyle>
 #include <QHeaderView>
@@ -19,8 +21,85 @@
 #include <QRadioButton>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <QPainter>
+#include <QMouseEvent>
+#include <QStyleOptionSlider>
 #include <algorithm>
 #include <stdexcept>
+
+namespace {
+class ThemeSlider final : public QSlider {
+public:
+    explicit ThemeSlider(QWidget *parent) : QSlider(Qt::Horizontal, parent) {}
+
+protected:
+    void mousePressEvent(QMouseEvent *event) override {
+        if (event->button() == Qt::LeftButton) {
+            QStyleOptionSlider option;
+            initStyleOption(&option);
+            const QRect currentHandle = style()->subControlRect(QStyle::CC_Slider, &option,
+                QStyle::SC_SliderHandle, this);
+            if (!currentHandle.contains(event->pos())) {
+                int target = minimum();
+                int nearestDistance = std::numeric_limits<int>::max();
+                for (int candidate = minimum(); candidate <= maximum(); ++candidate) {
+                    QStyleOptionSlider candidateOption = option;
+                    candidateOption.sliderPosition = candidate;
+                    candidateOption.sliderValue = candidate;
+                    const QPoint center = style()->subControlRect(QStyle::CC_Slider, &candidateOption,
+                        QStyle::SC_SliderHandle, this).center();
+                    const int distance = (event->pos() - center).manhattanLength();
+                    if (distance < nearestDistance) {
+                        target = candidate;
+                        nearestDistance = distance;
+                    }
+                }
+                setValue(target);
+                event->accept();
+                return;
+            }
+        }
+        QSlider::mousePressEvent(event);
+    }
+
+    void paintEvent(QPaintEvent *event) override {
+        QSlider::paintEvent(event);
+        QStyleOptionSlider option;
+        initStyleOption(&option);
+        const bool dark = palette().color(QPalette::Window).lightness() < 128;
+        QPainter painter(this);
+        const QColor modeColors[] = {QColor("#e8a82e"), QColor("#859cff"), QColor("#38b58d")};
+        for (int value = 0; value < 3; ++value) {
+            QStyleOptionSlider modeOption = option;
+            modeOption.sliderPosition = value;
+            modeOption.sliderValue = value;
+            const QRect modeHandle = style()->subControlRect(QStyle::CC_Slider, &modeOption,
+                QStyle::SC_SliderHandle, this);
+            const QPoint center = modeHandle.center();
+            QColor color = value == this->value()
+                ? modeColors[value] : palette().color(QPalette::Mid);
+            if (value != this->value()) color.setAlpha(190);
+            const auto icon = Theme::appearanceIcon(static_cast<Theme::Mode>(value), dark);
+            const qreal deviceRatio = devicePixelRatioF();
+            const QPixmap source = icon.pixmap(QSize(24, 24), deviceRatio);
+            QPixmap tinted(source.size());
+            tinted.setDevicePixelRatio(deviceRatio);
+            tinted.fill(Qt::transparent);
+            QPainter tintPainter(&tinted);
+            tintPainter.drawPixmap(QPointF(0, 0), source);
+            tintPainter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+            tintPainter.fillRect(QRectF(0, 0, 24, 24), color);
+            tintPainter.end();
+            painter.drawPixmap(QPointF(center.x() - 12, center.y() - 12), tinted);
+        }
+    }
+};
+
+QSettings appearanceSettings() {
+    return QSettings(QSettings::IniFormat, QSettings::UserScope,
+                     "VLC Music Shuffler", "Playlist Randomizer");
+}
+}
 
 // Qt and libVLC coordination: Scheduler advances only after a track is selected,
 // while this file decides when the media player may start or stop playback.
@@ -106,7 +185,7 @@ bool PlayerWindow::playPath(const std::string &path) {
     libvlc_media_player_set_media(player, media);
     seekSlider->setValue(0);
     seekSlider->setEnabled(false);
-    timeLabel->setText("0:00 / 0:00");
+    updateTimeLabels(0, 0);
     libvlc_media_release(media);
     libvlc_audio_set_volume(player, volumeSlider->value());
     int code = libvlc_media_player_play(player);
@@ -131,6 +210,18 @@ QString PlayerWindow::formatTime(libvlc_time_t milliseconds) {
     return QString("%1:%2").arg(seconds / 60).arg(seconds % 60, 2, 10, QChar('0'));
 }
 
+void PlayerWindow::updateTimeLabels(libvlc_time_t elapsed, libvlc_time_t duration) {
+    const auto clampedElapsed = std::clamp<libvlc_time_t>(elapsed, 0, std::max<libvlc_time_t>(duration, 0));
+    const auto displayedTime = showRemainingTime
+        ? std::max<libvlc_time_t>(duration - clampedElapsed, 0) : clampedElapsed;
+    timeToggleButton->setText((showRemainingTime ? "-" : "") + formatTime(displayedTime));
+    durationLabel->setText(formatTime(duration));
+    timeToggleButton->setToolTip(showRemainingTime ? "Show elapsed time" : "Show remaining time");
+    timeToggleButton->setAccessibleDescription(showRemainingTime
+        ? "Remaining playback time; click to show elapsed time"
+        : "Elapsed playback time; click to show remaining time");
+}
+
 void PlayerWindow::updateTransport() {
     const auto duration = hasStarted ? libvlc_media_player_get_length(player) : 0;
     const auto elapsed = hasStarted ? libvlc_media_player_get_time(player) : 0;
@@ -138,8 +229,8 @@ void PlayerWindow::updateTransport() {
     if (!seekSlider->isSliderDown()) {
         seekSlider->setValue(duration > 0 ? static_cast<int>(
             std::clamp(static_cast<double>(elapsed) / duration, 0.0, 1.0) * 10000) : 0);
-        timeLabel->setText(formatTime(elapsed) + " / " + formatTime(duration));
     }
+    updateTimeLabels(elapsed, duration);
 }
 
 void PlayerWindow::updateTrackLengths() {
@@ -188,18 +279,12 @@ void PlayerWindow::updateStatus() {
 void PlayerWindow::refreshList() {
     const auto chances = scheduler.nextChances();
     const double maximum = chances.empty() ? 0.0 : *std::max_element(chances.begin(), chances.end());
-    std::size_t forcedIndex = scheduler.size();
+    std::vector<bool> forcedTracks(scheduler.size(), false);
     if (scheduler.isShuffling() && scheduler.size() >= 5) {
-        i64 oldestLast = scheduler.playbackClock() + 1;
+        const i64 forcedAge = 2 * static_cast<i64>(scheduler.size()) + 1;
         for (std::size_t i = 0; i < scheduler.size(); ++i) {
-            const i64 candidate = scheduler.at(i).last;
-            if (candidate < oldestLast) {
-                oldestLast = candidate;
-                forcedIndex = i;
-            }
+            forcedTracks[i] = scheduler.playbackClock() - scheduler.at(i).last >= forcedAge;
         }
-        if (scheduler.playbackClock() - oldestLast < 2 * static_cast<i64>(scheduler.size()) + 1)
-            forcedIndex = scheduler.size();
     }
     songsList->setRowCount(static_cast<int>(scheduler.size()));
     for (std::size_t i = 0; i < scheduler.size(); ++i) {
@@ -236,7 +321,7 @@ void PlayerWindow::refreshList() {
             if (scheduler.isShuffling() && scheduler.size() >= 5) {
                 if (column == 1) {
                     boldAge = age < Scheduler::minimumLastAge(scheduler.size())
-                              || (forcedIndex == i);
+                              || forcedTracks[i];
                 } else {
                     boldAge = age < Scheduler::minimumSecondAge(scheduler.size());
                 }
@@ -255,6 +340,8 @@ void PlayerWindow::refreshList() {
             ? "--" : formatTime(length->second));
         duration->setFlags(duration->flags() & ~Qt::ItemIsDropEnabled);
         duration->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        duration->setBackground(song.path == currentPath
+            ? Theme::playingColor(darkTheme) : color);
         duration->setForeground(Theme::textColor(darkTheme));
         duration->setToolTip(length == trackLengths.end()
             ? "Track length is still loading" : "Track length");
@@ -359,6 +446,11 @@ PlayerWindow::PlayerWindow(fs::path playlist, std::vector<std::string> tracks, Q
                            const std::vector<const char *> &vlcArguments,
                            ShuffleWeight weight, bool startInShuffle)
         : QMainWindow(parent), playlistPath(std::move(playlist)) {
+    const int savedTheme = appearanceSettings().value("appearance/theme",
+        static_cast<int>(Theme::Mode::System)).toInt();
+    if (savedTheme >= static_cast<int>(Theme::Mode::Light)
+        && savedTheme <= static_cast<int>(Theme::Mode::System))
+        themeMode = static_cast<Theme::Mode>(savedTheme);
     scheduler.addMany(tracks);
     scheduler.loadHistory(historyPath());
     scheduler.setWeightMode(weight);
@@ -376,7 +468,18 @@ PlayerWindow::PlayerWindow(fs::path playlist, std::vector<std::string> tracks, Q
     vertical->setSpacing(8);
     nowPlaying = new QLabel("Nothing playing", central);
     nowPlaying->setWordWrap(true);
-    vertical->addWidget(nowPlaying);
+    auto *header = new QHBoxLayout();
+    header->addWidget(nowPlaying, 1);
+    themeSlider = new ThemeSlider(central);
+    themeSlider->setObjectName("themeSlider");
+    themeSlider->setAccessibleDescription("Light, dark, or system appearance");
+    themeSlider->setRange(static_cast<int>(Theme::Mode::Light), static_cast<int>(Theme::Mode::System));
+    themeSlider->setSingleStep(1);
+    themeSlider->setPageStep(1);
+    themeSlider->setFixedSize(132, 42);
+    themeSlider->setValue(static_cast<int>(themeMode));
+    header->addWidget(themeSlider, 0, Qt::AlignRight | Qt::AlignVCenter);
+    vertical->addLayout(header);
     vertical->addWidget(new QLabel("Drag rows to reorder. Last / Second last: plays elapsed (including initial ages).", central));
     songsList = new PlaylistTable(central);
     songsList->setDragEnabled(true);
@@ -422,9 +525,20 @@ PlayerWindow::PlayerWindow(fs::path playlist, std::vector<std::string> tracks, Q
     seekSlider->setRange(0, 10000);
     seekSlider->setTracking(false);
     seekSlider->setEnabled(false);
-    timeLabel = new QLabel("0:00 / 0:00", central);
+    timeToggleButton = new QPushButton("0:00", central);
+    timeToggleButton->setObjectName("currentTimeButton");
+    timeToggleButton->setAccessibleName("Current playback time");
+    timeToggleButton->setAccessibleDescription("Elapsed playback time; click to show remaining time");
+    timeToggleButton->setToolTip("Show remaining time");
+    timeToggleButton->setFlat(true);
+    timeToggleButton->setFixedWidth(QFontMetrics(timeToggleButton->font()).horizontalAdvance("-88888:88") + 12);
+    durationLabel = new QLabel("0:00", central);
+    durationLabel->setObjectName("durationLabel");
+    durationLabel->setAlignment(Qt::AlignCenter);
+    durationLabel->setFixedWidth(QFontMetrics(durationLabel->font()).horizontalAdvance("88888:88") + 12);
+    timeline->addWidget(timeToggleButton);
     timeline->addWidget(seekSlider, 1);
-    timeline->addWidget(timeLabel);
+    timeline->addWidget(durationLabel);
     vertical->addLayout(timeline);
 
     auto *controls = new QHBoxLayout();
@@ -448,20 +562,26 @@ PlayerWindow::PlayerWindow(fs::path playlist, std::vector<std::string> tracks, Q
     controls->addWidget(previousButton);
     controls->addWidget(pauseButton);
     controls->addWidget(nextButton);
-    auto *stop = new QPushButton("Stop", central);
+    auto *stop = new QPushButton(Theme::mediaIcon(Theme::MediaIcon::Stop, darkTheme), "", central);
+    stop->setAccessibleName("Stop");
     stop->setToolTip("Stop and close now; restart this song from the beginning next time");
-    stop->setStyleSheet(
-        "QPushButton { background-color: #c62828; color: white; border: 1px solid #8e1b1b; "
-        "border-radius: 4px; padding: 5px 12px; }"
-        "QPushButton:hover { background-color: #d32f2f; }"
-        "QPushButton:pressed { background-color: #a51f1f; }"
-        "QPushButton:focus { border: 2px solid #ffb4b4; }");
+    stop->setIconSize(QSize(24, 24));
+    stop->setFixedSize(44, 36);
     stopAfterButton = new QPushButton("Stop after this", central);
+    stopAfterButton->setObjectName("stopAfterButton");
     stopAfterButton->setCheckable(true);
     stopAfterButton->setToolTip("Close the app when this song ends; click again to cancel");
     controls->addWidget(stop);
     controls->addWidget(stopAfterButton);
+    controls->addStretch();
     connect(stop, &QPushButton::clicked, this, [this] { stopPlayback(); });
+    connect(themeSlider, &QSlider::valueChanged, this, [this](int value) {
+        themeMode = static_cast<Theme::Mode>(value);
+        auto settings = appearanceSettings();
+        settings.setValue("appearance/theme", value);
+        settings.sync();
+        applyTheme();
+    });
     vertical->addLayout(controls);
     auto *volume = new QHBoxLayout();
     volumeSlider = new QSlider(Qt::Horizontal, central);
@@ -480,7 +600,15 @@ PlayerWindow::PlayerWindow(fs::path playlist, std::vector<std::string> tracks, Q
     });
     connect(seekSlider, &QSlider::sliderMoved, this, [this](int value) {
         const auto duration = libvlc_media_player_get_length(player);
-        timeLabel->setText(formatTime(duration * value / 10000) + " / " + formatTime(duration));
+        updateTimeLabels(duration * value / 10000, duration);
+    });
+    connect(timeToggleButton, &QPushButton::clicked, this, [this] {
+        showRemainingTime = !showRemainingTime;
+        const auto duration = hasStarted ? libvlc_media_player_get_length(player) : 0;
+        const auto elapsed = seekSlider->isSliderDown()
+            ? duration * seekSlider->sliderPosition() / 10000
+            : (hasStarted ? libvlc_media_player_get_time(player) : 0);
+        updateTimeLabels(elapsed, duration);
     });
     // sliderMoved handles preview; actionTriggered also covers keyboard and groove clicks.
     connect(seekSlider, &QSlider::sliderReleased, this, [this] {
@@ -555,8 +683,31 @@ void PlayerWindow::changeEvent(QEvent *event) {
 }
 
 void PlayerWindow::applyTheme() {
-    darkTheme = Theme::systemIsDark();
+    darkTheme = Theme::isDark(themeMode);
     setPalette(Theme::palette(darkTheme));
+    stopAfterButton->setStyleSheet(QString(
+        "QPushButton { color: %1; border: 1px solid palette(mid); border-radius: 4px; padding: 5px 12px; }"
+        "QPushButton:checked { border: 2px solid #c62828; }")
+        .arg(Theme::textColor(darkTheme).name()));
+    if (themeSlider) {
+        const QString name = QString::fromLatin1(Theme::modeName(themeMode));
+        themeSlider->setToolTip("Appearance: " + name);
+        themeSlider->setAccessibleName("Appearance: " + name);
+        const QString track = darkTheme ? "#30353d" : "#e2e7ee";
+        const QString border = darkTheme ? "#59616d" : "#c2cad5";
+        const QString window = darkTheme ? "#20242a" : "#ffffff";
+        const QString accent = darkTheme ? "#7599dc" : "#3977bd";
+        themeSlider->setStyleSheet(QString(
+            "QSlider::groove:horizontal { height: 32px; background: %1; "
+            "border: 1px solid %2; border-radius: 10px; margin: 0 4px; }"
+            "QSlider::sub-page:horizontal, QSlider::add-page:horizontal { background: transparent; }"
+            "QSlider::handle:horizontal { width: 34px; margin: 0 -2px; border-radius: 8px; "
+            "background: %3; border: 2px solid %4; }"
+            "QSlider::handle:horizontal:hover { background: %5; }"
+            "QSlider::handle:horizontal:pressed { background: %4; }")
+            .arg(track, border, window, accent, track));
+        themeSlider->update();
+    }
     previousButton->setIcon(Theme::mediaIcon(Theme::MediaIcon::Previous, darkTheme));
     nextButton->setIcon(Theme::mediaIcon(Theme::MediaIcon::Next, darkTheme));
     updatePlayPauseButton();

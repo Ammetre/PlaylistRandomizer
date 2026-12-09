@@ -3,6 +3,7 @@
 #include <QPainter>
 #include <QStyleHints>
 #include <QPolygonF>
+#include <QPainterPath>
 #include <algorithm>
 
 // Converts platform/theme colors into one shared dark/light representation.
@@ -13,6 +14,19 @@ bool Theme::systemIsDark() {
 #endif
     // Qt 5 / older Qt 6: follow the palette supplied by the platform theme.
     return QApplication::palette().color(QPalette::Window).lightness() < 128;
+}
+
+bool Theme::isDark(Mode mode) {
+    return mode == Mode::Dark || (mode == Mode::System && systemIsDark());
+}
+
+const char *Theme::modeName(Mode mode) {
+    switch (mode) {
+    case Mode::Light: return "Light";
+    case Mode::Dark: return "Dark";
+    case Mode::System: return "System";
+    }
+    return "System";
 }
 
 QPalette Theme::palette(bool dark) {
@@ -63,10 +77,51 @@ QIcon Theme::mediaIcon(MediaIcon icon, bool dark) {
             painter.drawRect(QRectF(17, 5, 3, 14));
             painter.drawPolygon(QPolygonF{QPointF(5, 4), QPointF(17, 12), QPointF(5, 20)});
             break;
+        case MediaIcon::Stop:
+            painter.setBrush(QColor("#e53935"));
+            painter.drawRect(QRectF(6, 6, 12, 12));
+            break;
         }
         painter.end();
         for (auto mode : {QIcon::Normal, QIcon::Disabled, QIcon::Active, QIcon::Selected})
             result.addPixmap(pixmap, mode);
+    }
+    return result;
+}
+
+QIcon Theme::appearanceIcon(Mode mode, bool dark) {
+    QIcon result;
+    for (int size : {16, 32, 64}) {
+        QPixmap pixmap(size, size);
+        pixmap.fill(Qt::transparent);
+        QPainter painter(&pixmap);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.scale(size / 24.0, size / 24.0);
+        const QColor foreground = dark ? Qt::white : QColor("#202020");
+        painter.setPen(QPen(foreground, 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter.setBrush(Qt::NoBrush);
+        if (mode == Mode::Light) {
+            painter.drawEllipse(QRectF(8, 8, 8, 8));
+            for (int angle = 0; angle < 360; angle += 45) {
+                painter.save();
+                painter.translate(12, 12);
+                painter.rotate(angle);
+                painter.drawLine(QPointF(0, -7), QPointF(0, -10));
+                painter.restore();
+            }
+        } else if (mode == Mode::Dark) {
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(foreground);
+            painter.drawEllipse(QRectF(5, 4, 15, 16));
+            painter.setCompositionMode(QPainter::CompositionMode_Clear);
+            painter.drawEllipse(QRectF(11, 1, 13, 15));
+        } else {
+            painter.drawRoundedRect(QRectF(3, 4, 18, 13), 1.5, 1.5);
+            painter.drawLine(QPointF(12, 17), QPointF(12, 20));
+            painter.drawLine(QPointF(8, 21), QPointF(16, 21));
+        }
+        painter.end();
+        result.addPixmap(pixmap);
     }
     return result;
 }

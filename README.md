@@ -160,9 +160,9 @@ clock - second >= ceil(5N / 4)
 Eligible tracks have weight `(clock-last)^p`, where p is 1.5 for s (the default), or
 2 for q. Sampling is proportional to weight. The status bar shows the exponent;
 tooltip probabilities and colors use the selected exponent.
-If the oldest track's last age reaches `2N+1`, that track is forced instead. Ties
-for oldest use playlist order. `nextChances()` includes this override, so tooltips
-and colors describe the actual next-pick distribution.
+When one or more tracks reach a last age of `2N+1`, only those tracks are eligible
+for the next selection, with equal probability. `nextChances()` includes this
+override, so tooltips and colors describe the actual next-pick distribution.
 
 On selection, clock increases by one, previous last becomes second, and last
 becomes the new clock. A segment tree stores count, sum(last), and sum(last^2),

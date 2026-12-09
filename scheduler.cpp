@@ -70,9 +70,14 @@ std::vector<double> Scheduler::nextChances() const {
         chances[loopNext] = 1.0;
         return chances;
     }
-    const auto [oldestIndex, oldestLast] = tree.oldest();
-    if (clock - oldestLast >= 2 * static_cast<i64>(songs.size()) + 1) {
-        chances[oldestIndex] = 1.0;
+    const i64 forcedAge = 2 * static_cast<i64>(songs.size()) + 1;
+    std::size_t forcedCount = 0;
+    for (const Song &song : songs)
+        if (clock - song.last >= forcedAge) ++forcedCount;
+    if (forcedCount > 0) {
+        const double chance = 1.0 / static_cast<double>(forcedCount);
+        for (std::size_t i = 0; i < songs.size(); ++i)
+            if (clock - songs[i].last >= forcedAge) chances[i] = chance;
         return chances;
     }
     long double total = 0;
@@ -139,9 +144,20 @@ std::size_t Scheduler::next() {
     if (!shuffle || n < 5) {
         index = loopNext;
     } else {
-        const auto [oldestIndex, oldestLast] = tree.oldest();
-        if (clock - oldestLast >= 2 * n + 1) {
-            index = oldestIndex;
+        const i64 forcedAge = 2 * n + 1;
+        std::size_t forcedCount = 0;
+        for (const Song &song : songs)
+            if (clock - song.last >= forcedAge) ++forcedCount;
+        if (forcedCount > 0) {
+            std::size_t choice = static_cast<std::size_t>(uniformBelow(forcedCount));
+            for (std::size_t i = 0; i < songs.size(); ++i) {
+                if (clock - songs[i].last < forcedAge) continue;
+                if (choice == 0) {
+                    index = i;
+                    break;
+                }
+                --choice;
+            }
         } else {
             const i128 weight = tree.totalWeight(clock);
             if (weight <= 0) {
@@ -154,7 +170,7 @@ std::size_t Scheduler::next() {
                 // Propose with age^2, accept with sqrt(minAge/age).
                 // Their product is proportional to age^1.5. Rejected proposals
                 // never advance the clock or modify history/eligibility.
-                // The forced-oldest check above bounds integer age <= 2N, so acceptance
+                // The forced-track check above bounds integer age <= 2N, so acceptance
                 // is at least 1/2: expected O(log N), not worst-case.
                 for (;;) {
                     index = tree.sample(clock, uniformBelow(static_cast<u128>(weight)));

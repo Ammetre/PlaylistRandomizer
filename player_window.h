@@ -1,5 +1,6 @@
 #pragma once
 #include "scheduler.h"
+#include "theme.h"
 #include <QMainWindow>
 #include <vlc/vlc.h>
 #include <unordered_map>
@@ -26,7 +27,9 @@ class PlayerWindow : public QMainWindow {
     QLabel *status = nullptr;
     QLabel *legend = nullptr;
     QPushButton *nextButton = nullptr;
+    QSlider *themeSlider = nullptr;
     bool darkTheme = false;
+    Theme::Mode themeMode = Theme::Mode::System;
     bool uiReady = false;
     void applyTheme();
     void changeEvent(QEvent *event) override;
@@ -36,7 +39,9 @@ class PlayerWindow : public QMainWindow {
     QPushButton *stopAfterButton = nullptr;
     QSlider *seekSlider = nullptr;
     QSlider *volumeSlider = nullptr;
-    QLabel *timeLabel = nullptr;
+    QPushButton *timeToggleButton = nullptr;
+    QLabel *durationLabel = nullptr;
+    bool showRemainingTime = false;
     std::string previousPath;
     QRadioButton *shuffleButton = nullptr;
     QTimer *pollTimer = nullptr;
@@ -63,6 +68,8 @@ class PlayerWindow : public QMainWindow {
     bool playPath(const std::string &path);
 
     static QString formatTime(libvlc_time_t milliseconds);
+
+    void updateTimeLabels(libvlc_time_t elapsed, libvlc_time_t duration);
 
     void updateTransport();
 

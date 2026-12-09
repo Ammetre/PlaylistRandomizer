@@ -4,13 +4,16 @@
 #include "player_window.h"
 #include "theme.h"
 #include <QApplication>
+#include <QLabel>
 #include <QPushButton>
 #include <QTemporaryDir>
 #include <QTableWidget>
 #include <QStyleHints>
 #include <QEventLoop>
+#include <QMouseEvent>
 #include <QTimer>
 #include <QSlider>
+#include <QSettings>
 #include <QFile>
 #include <fstream>
 #include <iostream>
@@ -122,13 +125,13 @@ static void thresholdBoundaries(const fs::path &root) {
         for (int i = 0; i < n; ++i) paths.push_back(std::to_string(i));
         const int lastMinimum = (n + 1) / 2;
         const int secondMinimum = (5 * n + 3) / 4;
-        auto fixture = [&](int firstAge, int secondAge) {
+        auto fixture = [&](int firstAge, int secondAge, bool secondForced = false) {
             std::ofstream file(filePath);
             file << "{\"version\":1,\"clock\":\"100\",\"shuffle\":true,\"nextPath\":\"0\",\"songs\":[";
             for (int i = 0; i < n; ++i) {
                 if (i) file << ',';
                 file << "{\"path\":\"" << paths[i] << "\",\"last\":\""
-                     << 100 - (i == 0 ? firstAge : (i == 1 ? n + 1 : 1))
+                     << 100 - (i == 0 ? firstAge : (i == 1 ? (secondForced ? firstAge : n + 1) : 1))
                      << "\",\"second\":\"" << (i == 0 ? 100 - secondAge : 0) << "\"}";
             }
             file << "]}";
@@ -144,7 +147,14 @@ static void thresholdBoundaries(const fs::path &root) {
             check(scheduler.nextChances()[0] < 1, "Oldest forced before 2N+1");
             fixture(2 * n + 1, 2 * n + 1); scheduler.loadHistory(filePath);
             check(scheduler.nextChances()[0] == 1 && scheduler.next() == 0,
-                  "Oldest not forced at 2N+1");
+                "Oldest not forced at 2N+1");
+            fixture(2 * n + 1, 2 * n + 1, true); scheduler.loadHistory(filePath);
+            const auto forcedChances = scheduler.nextChances();
+            check(forcedChances[0] == 0.5 && forcedChances[1] == 0.5,
+                "Multiple forced tracks do not share probability equally");
+            const auto forcedSelection = scheduler.next();
+            check(forcedSelection == 0 || forcedSelection == 1,
+                "Forced selection chose a track below the age threshold");
         }
     }
 }
@@ -183,8 +193,15 @@ static void checkIcon(const QIcon &icon, bool dark) {
 }
 
 static void themes(const fs::path &root) {
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, QString::fromStdString(root.string()));
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope,
+                       "VLC Music Shuffler", "Playlist Randomizer");
+    settings.setValue("appearance/theme", static_cast<int>(Theme::Mode::System));
     PlayerWindow window(root / "empty.m3u", {}, nullptr, {"--aout=dummy", "--no-video"});
     window.show();
+    auto *themeSlider = window.findChild<QSlider *>("themeSlider");
+    check(themeSlider && themeSlider->minimum() == 0 && themeSlider->maximum() == 2,
+          "Missing three-position appearance slider");
     for (bool dark : {false, true, false}) {
         // Offscreen Qt has no desktop theme; emulate platform palette changes.
         QPalette platformPalette = QApplication::palette();
@@ -194,6 +211,9 @@ static void themes(const fs::path &root) {
         check(Theme::systemIsDark() == dark, "Platform theme not detected");
         check((window.palette().color(QPalette::Window).lightness() < 128) == dark,
               "Window did not follow theme change");
+          auto *stopAfter = window.findChild<QPushButton *>("stopAfterButton");
+          check(stopAfter && stopAfter->styleSheet().contains(Theme::textColor(dark).name()),
+              "Stop-after-this text color did not follow the theme");
         for (auto *button : window.findChildren<QPushButton *>()) {
             const auto name = button->accessibleName();
             if (name == "Previous" || name == "Next" || name == "Play") checkIcon(button->icon(), dark);
@@ -202,6 +222,24 @@ static void themes(const fs::path &root) {
                           Theme::MediaIcon::Previous, Theme::MediaIcon::Next})
             checkIcon(Theme::mediaIcon(icon, dark), dark);
     }
+        themeSlider->setValue(static_cast<int>(Theme::Mode::Light));
+        check(window.palette().color(QPalette::Window).lightness() >= 128,
+            "Light appearance override failed");
+        themeSlider->setValue(static_cast<int>(Theme::Mode::Dark));
+        check(window.palette().color(QPalette::Window).lightness() < 128,
+            "Dark appearance override failed");
+        themeSlider->setValue(static_cast<int>(Theme::Mode::Light));
+        const QPointF clickPosition(themeSlider->width() - 8, themeSlider->height() / 2);
+        QMouseEvent systemClick(QEvent::MouseButtonPress, clickPosition,
+            QPointF(themeSlider->mapToGlobal(clickPosition.toPoint())), QPointF(),
+            Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(themeSlider, &systemClick);
+        check(themeSlider->value() == static_cast<int>(Theme::Mode::System),
+              "Clicking System from Light did not select System directly");
+        check(window.palette().color(QPalette::Window).lightness() >= 128,
+            "System appearance override failed");
+        check(settings.value("appearance/theme").toInt() == static_cast<int>(Theme::Mode::System),
+            "Appearance preference was not saved");
     window.close();
 }
 
@@ -240,6 +278,8 @@ static void transport(const fs::path &root) {
     {
         PlayerWindow window(root / "playlist.m3u", paths, nullptr, {"--aout=dummy", "--no-video"});
         window.show(); waitForEvents(250);
+        auto *stop = button(window, "Stop");
+        check(stop->text().isEmpty() && !stop->icon().isNull(), "Stop is not an icon-only control");
         button(window, "Next")->click(); waitForEvents(250);
         const auto before = history();
         button(window, "Previous")->click(); waitForEvents(150);
@@ -260,7 +300,11 @@ static void transport(const fs::path &root) {
         PlayerWindow window(root / "playlist.m3u", paths, nullptr, {"--aout=dummy", "--no-video"});
         window.show(); waitForEvents(300);
         button(window, "Pause")->click();
-        button(window, "Stop after this")->click();
+        auto *stopAfter = button(window, "Stop after this");
+        stopAfter->click();
+        check(stopAfter->isChecked()
+                  && stopAfter->styleSheet().contains("QPushButton:checked"),
+              "Stop after this has no selected red-border style");
         window.close(); // Same closeEvent as the title-bar X; overrides pending auto-close.
         check(!window.isVisible(), "Title-bar close did not hide window");
         check(history().stoppedTrack() == paths[1], "Title-bar close did not save paused track");
@@ -273,9 +317,24 @@ static void transport(const fs::path &root) {
         check(resumed.playbackClock() == 2 && resumed.stoppedTrack().empty(),
               "Stop restart changed clock or failed to consume override");
         check(window.findChild<QTableWidget *>()->currentRow() == 1, "Restart did not select stopped track");
+        auto *table = window.findChild<QTableWidget *>();
+        const int playingRow = table->currentRow();
+        check(table->item(playingRow, 0)->background().color()
+                  == table->item(playingRow, 3)->background().color(),
+              "Current track name and duration backgrounds do not match");
         button(window, "Stop after this")->click();
         auto *seek = window.findChild<QSlider *>("seekSlider");
         check(seek && seek->isEnabled(), "Seek not enabled for WAV");
+          auto *currentTime = window.findChild<QPushButton *>("currentTimeButton");
+          auto *duration = window.findChild<QLabel *>("durationLabel");
+          check(currentTime && duration && currentTime->width() > 0 && duration->width() > 0,
+              "Playback time fields are missing or have no reserved width");
+          const int timeWidth = currentTime->width();
+          currentTime->click();
+          check(currentTime->text().startsWith('-'), "Remaining time is not shown as a negative value");
+          check(currentTime->width() == timeWidth, "Time toggle changed the reserved field width");
+          currentTime->click();
+          check(!currentTime->text().startsWith('-'), "Elapsed time toggle did not restore elapsed display");
         seek->setSliderPosition(9500); seek->triggerAction(QAbstractSlider::SliderMove);
         for (int i = 0; i < 30 && window.isVisible(); ++i) waitForEvents(100);
         check(!window.isVisible(), "Stop after this did not close window");
